@@ -83,7 +83,7 @@ export async function computeOffer(betId: number, userId: number): Promise<Casho
 
 export async function acceptCashout(betId: number, userId: number): Promise<{ ok: true; cashoutValueMinor: string } | { ok: false; error: string }> {
   // Re-compute offer inside a transaction so price doesn't move under us.
-  return db.$transaction(async (tx) => {
+  const result = await db.$transaction(async (tx) => {
     const bet = await tx.bet.findUnique({
       where: { id: betId },
       include: { selection: true, market: true }
@@ -157,21 +157,31 @@ export async function acceptCashout(betId: number, userId: number): Promise<{ ok
       }
     });
 
-    await audit({
-      actorType: "USER",
-      actorId: userId,
-      action: "bet.cashout",
-      subjectType: "bet",
-      subjectId: bet.id,
-      metadata: {
+    return {
+      ok: true as const,
+      cashoutValueMinor: cashoutValueMinor.toString(),
+      auditMeta: {
+        betId: bet.id,
         oddsOrig: Oorig,
         oddsNow: Onow,
         stake: bet.stakeMinor.toString(),
         lockedProfit: lockedProfitMinor.toString(),
         cashoutValue: cashoutValueMinor.toString()
       }
-    });
+    };
+  }, { maxWait: 30_000, timeout: 20_000 });
 
-    return { ok: true as const, cashoutValueMinor: cashoutValueMinor.toString() };
-  });
+  // Audit outside the transaction — uses the top-level client; must not
+  // deadlock against our own write lock.
+  if (result.ok) {
+    await audit({
+      actorType: "USER",
+      actorId: userId,
+      action: "bet.cashout",
+      subjectType: "bet",
+      subjectId: result.auditMeta.betId,
+      metadata: result.auditMeta
+    });
+  }
+  return result;
 }
