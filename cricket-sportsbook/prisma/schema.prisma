@@ -1,0 +1,295 @@
+// Cricket sportsbook schema.
+// Dev: SQLite. Production: swap datasource to "postgresql", keep rest.
+// Amounts are stored as BigInt in MINOR UNITS (pence). Never float. Ever.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────── Users & accounts ─────────────
+
+model User {
+  id                 Int       @id @default(autoincrement())
+  email              String    @unique
+  phone              String?   @unique
+  passwordHash       String
+  firstName          String
+  lastName           String
+  dob                DateTime
+  countryCode        String    @default("GB")
+  postcode           String?
+  role               String    @default("USER") // USER | ADMIN | TRADER
+  kycStatus          String    @default("UNVERIFIED") // UNVERIFIED | PENDING | VERIFIED | REJECTED
+  kycTier            Int       @default(0) // 0,1,2,3 — progressive
+  status             String    @default("ACTIVE") // ACTIVE | FROZEN | SELF_EXCLUDED | CLOSED
+  selfExcludedUntil  DateTime?
+  dailyDepositLimit  BigInt    @default(50000)   // £500.00
+  weeklyDepositLimit BigInt    @default(200000)  // £2,000
+  monthlyDepositLimit BigInt   @default(500000)  // £5,000
+  singleBetLimit     BigInt    @default(100000)  // £1,000
+  sessionStartedAt   DateTime?
+  lastRealityCheckAt DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  accounts           Account[]
+  bets               Bet[]
+  sessions           Session[]
+  auditEvents        AuditEvent[]
+  kycDocuments       KycDocument[]
+  rgEvents           RgEvent[]
+}
+
+// Ledger accounts. User has many (main, bonus, locked). House has house_liability, house_revenue, promo_pool, gst_payable, pg_suspense.
+model Account {
+  id           Int      @id @default(autoincrement())
+  accountType  String   // user_main | user_bonus | user_locked | house_liability | house_revenue | pg_suspense | promo_pool | duty_payable
+  userId       Int?
+  user         User?    @relation(fields: [userId], references: [id])
+  currency     String   @default("GBP")
+  balanceMinor BigInt   @default(0)   // denormalized snapshot; reconciled from ledger entries
+  createdAt    DateTime @default(now())
+  closedAt    DateTime?
+
+  entries      LedgerEntry[]
+
+  @@unique([userId, accountType, currency])
+  @@index([accountType])
+}
+
+// ─────────────────────────────────────────── Double-entry ledger ─────────
+
+model LedgerTransaction {
+  id              Int           @id @default(autoincrement())
+  txType          String        // deposit | withdrawal | bet_place | bet_settle_win | bet_settle_loss | refund | bonus_grant | duty_accrual | adjust_manual
+  idempotencyKey  String        @unique
+  referenceType   String?       // bet | payment | admin_adjustment
+  referenceId     Int?
+  createdAt       DateTime      @default(now())
+  createdBy       String?       // service name or admin id
+
+  entries         LedgerEntry[]
+
+  @@index([referenceType, referenceId])
+  @@index([createdAt])
+}
+
+model LedgerEntry {
+  id          Int                @id @default(autoincrement())
+  txId        Int
+  tx          LedgerTransaction  @relation(fields: [txId], references: [id])
+  accountId   Int
+  account     Account            @relation(fields: [accountId], references: [id])
+  amountMinor BigInt             // signed; sum per tx per currency must == 0
+  currency    String             @default("GBP")
+  createdAt   DateTime           @default(now())
+
+  @@index([accountId, createdAt])
+  @@index([txId])
+}
+
+// ─────────────────────────────────────────── Sessions / auth ─────────────
+
+model Session {
+  id           String   @id @default(cuid())
+  userId       Int
+  user         User     @relation(fields: [userId], references: [id])
+  tokenHash    String   @unique
+  userAgent    String?
+  ip           String?
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  createdAt    DateTime @default(now())
+
+  @@index([userId])
+}
+
+// ─────────────────────────────────────────── KYC ─────────────────────────
+
+model KycDocument {
+  id          Int      @id @default(autoincrement())
+  userId      Int
+  user        User     @relation(fields: [userId], references: [id])
+  docType     String   // passport | driving_license | utility_bill | bank_statement | selfie
+  status      String   // pending | approved | rejected
+  vendorRef   String?  // opaque vendor reference (Onfido/Veriff)
+  reviewerId  Int?
+  reviewNote  String?
+  createdAt   DateTime @default(now())
+  reviewedAt  DateTime?
+
+  @@index([userId])
+}
+
+// ─────────────────────────────────────────── Responsible-gaming events ───
+
+model RgEvent {
+  id         Int      @id @default(autoincrement())
+  userId     Int
+  user       User     @relation(fields: [userId], references: [id])
+  eventType  String   // limit_set | limit_raised | reality_check_shown | self_exclude | cool_off | affordability_flag
+  metadata   String   // JSON blob
+  createdAt  DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+// ─────────────────────────────────────────── Cricket catalog ─────────────
+
+model Team {
+  id         Int     @id @default(autoincrement())
+  name       String  @unique
+  shortName  String
+  flag       String? // emoji or code
+  homeMatches Match[] @relation("HomeTeam")
+  awayMatches Match[] @relation("AwayTeam")
+}
+
+model Match {
+  id            Int      @id @default(autoincrement())
+  sport         String   @default("cricket")
+  format        String   // T20 | ODI | Test | T10 | Hundred
+  competition   String   // IPL 2026 | The Hundred 2026 etc.
+  homeTeamId    Int
+  homeTeam      Team     @relation("HomeTeam", fields: [homeTeamId], references: [id])
+  awayTeamId    Int
+  awayTeam      Team     @relation("AwayTeam", fields: [awayTeamId], references: [id])
+  startsAt      DateTime
+  status        String   @default("SCHEDULED") // SCHEDULED | IN_PLAY | COMPLETED | ABANDONED | VOID
+  scoreHome     String?  // e.g. "127/3 (14.2)"
+  scoreAway     String?
+  currentOver   Float?
+  ballsThisOver String?  // e.g. "1,4,W,.,2" for the current over
+  createdAt     DateTime @default(now())
+
+  markets       Market[]
+
+  @@index([status, startsAt])
+}
+
+model Market {
+  id           Int      @id @default(autoincrement())
+  matchId      Int
+  match        Match    @relation(fields: [matchId], references: [id])
+  marketType   String   // match_odds | bookmaker | toss | session_runs | over_runs | fall_of_wicket | top_batsman | player_runs
+  title        String   // human: "Match Odds", "India - 6 over runs"
+  parameters   String   // JSON: {over_start:0, over_end:6, team:"home"} etc.
+  status       String   @default("OPEN") // OPEN | SUSPENDED | CLOSED | SETTLED | VOIDED
+  displayOrder Int      @default(100)
+  openedAt     DateTime @default(now())
+  closedAt     DateTime?
+  settledAt    DateTime?
+  winningSelectionId Int?
+  winningValue String?  // for session-type markets, the actual line result
+
+  selections   Selection[]
+  bets         Bet[]
+
+  @@index([matchId, status])
+}
+
+model Selection {
+  id             Int      @id @default(autoincrement())
+  marketId       Int
+  market         Market   @relation(fields: [marketId], references: [id])
+  name           String   // "India", "Australia", "Yes", "No", "Over 79.5"
+  sortOrder      Int      @default(100)
+  backOdds       Float?   // decimal odds (e.g. 1.82)
+  layOdds        Float?
+  backVolumeMinor BigInt? @default(0)
+  layVolumeMinor  BigInt? @default(0)
+  status         String   @default("OPEN") // OPEN | SUSPENDED
+  createdAt      DateTime @default(now())
+
+  bets           Bet[]    @relation("SelectionBets")
+
+  @@index([marketId])
+}
+
+// ─────────────────────────────────────────── Bets ────────────────────────
+
+model Bet {
+  id                    Int       @id @default(autoincrement())
+  userId                Int
+  user                  User      @relation(fields: [userId], references: [id])
+  marketId              Int
+  market                Market    @relation(fields: [marketId], references: [id])
+  selectionId           Int
+  selection             Selection @relation("SelectionBets", fields: [selectionId], references: [id])
+  side                  String    // BACK | LAY
+  stakeMinor            BigInt
+  oddsDecimal           Float
+  potentialReturnMinor  BigInt    // stake * odds (what user gets if they win, includes stake)
+  liabilityMinor        BigInt    // what user can lose (BACK: stake, LAY: (odds-1)*stake)
+  status                String    @default("ACCEPTED")
+      // ACCEPTED | MATCHED | SETTLED_WON | SETTLED_LOST | VOIDED | CASHED_OUT
+  placedAt              DateTime  @default(now())
+  settledAt             DateTime?
+  cashoutValueMinor     BigInt?
+  placeTxId             Int?
+  settleTxId            Int?
+  idempotencyKey        String
+  clientIp              String?
+  deviceFingerprint     String?
+
+  @@unique([userId, idempotencyKey])
+  @@index([marketId, status])
+  @@index([userId, placedAt])
+  @@index([status])
+}
+
+// ─────────────────────────────────────────── Payments (mocked) ───────────
+
+model PaymentIntent {
+  id          Int      @id @default(autoincrement())
+  userId      Int
+  direction   String   // DEPOSIT | WITHDRAWAL
+  amountMinor BigInt
+  currency    String   @default("GBP")
+  method      String   // mock_card | mock_bank | mock_upi
+  status      String   // PENDING | SUCCEEDED | FAILED | REFUNDED
+  gatewayRef  String?
+  failureCode String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([userId, createdAt])
+}
+
+// ─────────────────────────────────────────── Audit log (append-only) ─────
+
+model AuditEvent {
+  id         Int      @id @default(autoincrement())
+  actorType  String   // USER | ADMIN | SYSTEM
+  actorId    Int?
+  actor      User?    @relation(fields: [actorId], references: [id])
+  action     String   // bet.placed | market.suspended | kyc.approved etc.
+  subjectType String?
+  subjectId   Int?
+  metadata    String  // JSON blob
+  ip          String?
+  createdAt   DateTime @default(now())
+
+  @@index([actorId, createdAt])
+  @@index([action])
+}
+
+// ─────────────────────────────────────────── Self-exclusion registry ─────
+// Shared across tenants — for UK, acts as the local mirror for GAMSTOP.
+
+model SelfExclusionRegistry {
+  id            Int      @id @default(autoincrement())
+  emailHash     String   @unique
+  phoneHash     String?
+  nameDobHash   String?
+  excludedUntil DateTime
+  source        String   // SELF | GAMSTOP | ADMIN
+  createdAt     DateTime @default(now())
+
+  @@index([excludedUntil])
+}
